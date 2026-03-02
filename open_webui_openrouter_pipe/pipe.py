@@ -377,7 +377,7 @@ class Pipe:
 
         # Initialize HTTP session if not already created
         if not self._http_session:
-            timeout = aiohttp.ClientTimeout(total=30)
+            timeout = aiohttp.ClientTimeout(total=10)
             connector = aiohttp.TCPConnector(limit=100, limit_per_host=10)
             self._http_session = aiohttp.ClientSession(
                 timeout=timeout,

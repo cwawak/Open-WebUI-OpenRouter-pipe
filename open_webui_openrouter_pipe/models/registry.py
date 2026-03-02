@@ -161,6 +161,7 @@ class OpenRouterModelRegistry:
     _consecutive_failures: int = 0
     _last_error: str | None = None
     _last_error_time: float = 0.0
+    _background_refresh_task: "asyncio.Task[None] | None" = None
 
     @classmethod
     @timed
@@ -183,10 +184,43 @@ class OpenRouterModelRegistry:
         if cls._specs and now < next_refresh:
             return
 
+        # Stale but non-empty: return cached data immediately and refresh in
+        # the background so the caller is never blocked by a catalog fetch.
+        if cls._specs:
+            task = cls._background_refresh_task
+            if task is None or task.done():
+                cls._background_refresh_task = asyncio.ensure_future(
+                    cls._run_background_refresh(
+                        session,
+                        base_url=base_url,
+                        api_key=api_key,
+                        cache_seconds=cache_seconds,
+                        logger=logger,
+                        http_referer=http_referer,
+                    )
+                )
+            return
+
+        # Empty cache: must block on first load.
         async with cls._lock:
             now = time.time()
             next_refresh = cls._next_refresh_after or (cls._last_fetch + cache_seconds)
             if cls._specs and now < next_refresh:
+                return
+            # Another coroutine may have populated the cache while we waited.
+            if cls._specs:
+                task = cls._background_refresh_task
+                if task is None or task.done():
+                    cls._background_refresh_task = asyncio.ensure_future(
+                        cls._run_background_refresh(
+                            session,
+                            base_url=base_url,
+                            api_key=api_key,
+                            cache_seconds=cache_seconds,
+                            logger=logger,
+                            http_referer=http_referer,
+                        )
+                    )
                 return
             try:
                 await cls._refresh(
@@ -203,6 +237,41 @@ class OpenRouterModelRegistry:
                     raise
                 logger.warning(
                     "OpenRouter catalog refresh failed (%s). Serving %d cached model(s).",
+                    exc,
+                    len(cls._models),
+                )
+                return
+            cls._record_refresh_success(cache_seconds)
+
+    @classmethod
+    async def _run_background_refresh(
+        cls,
+        session: aiohttp.ClientSession,
+        *,
+        base_url: str,
+        api_key: str,
+        cache_seconds: int,
+        logger: logging.Logger,
+        http_referer: str | None = None,
+    ) -> None:
+        """Refresh the catalog without blocking callers that have stale cache."""
+        async with cls._lock:
+            now = time.time()
+            next_refresh = cls._next_refresh_after or (cls._last_fetch + cache_seconds)
+            if cls._specs and now < next_refresh:
+                return
+            try:
+                await cls._refresh(
+                    session,
+                    base_url=base_url,
+                    api_key=api_key,
+                    logger=logger,
+                    http_referer=http_referer,
+                )
+            except Exception as exc:
+                cls._record_refresh_failure(exc, cache_seconds)
+                logger.warning(
+                    "Background catalog refresh failed (%s). Serving %d cached model(s).",
                     exc,
                     len(cls._models),
                 )
@@ -232,28 +301,36 @@ class OpenRouterModelRegistry:
             "HTTP-Referer": (http_referer or _OPENROUTER_REFERER),
         }
         _debug_print_request(headers, {"method": "GET", "url": url}, logger=logger)
-        try:
+
+        async def _fetch_models() -> list[dict[str, Any]]:
             async with session.get(url, headers=headers) as resp:
                 if resp.status >= 400:
                     await _debug_print_error_response(resp, logger=logger)
                 resp.raise_for_status()
-                payload = await resp.json()
-        except Exception as exc:
-            logger.error("Failed to load OpenRouter model catalog: %s", exc)
-            raise
+                return (await resp.json()).get("data") or []
 
-        data = payload.get("data") or []
-        zdr_model_ids: set[str] | None = None
-        try:
-            zdr_model_ids = await cls._fetch_zdr_model_ids(
+        models_result, zdr_result = await asyncio.gather(
+            _fetch_models(),
+            cls._fetch_zdr_model_ids(
                 session,
                 base_url=base_url,
                 api_key=api_key,
                 logger=logger,
                 http_referer=http_referer,
-            )
-        except Exception as exc:
-            logger.warning("Failed to load OpenRouter ZDR endpoint list: %s", exc)
+            ),
+            return_exceptions=True,
+        )
+
+        if isinstance(models_result, BaseException):
+            logger.error("Failed to load OpenRouter model catalog: %s", models_result)
+            raise models_result
+
+        data: list[dict[str, Any]] = models_result
+        zdr_model_ids: set[str] | None = None
+        if isinstance(zdr_result, BaseException):
+            logger.warning("Failed to load OpenRouter ZDR endpoint list: %s", zdr_result)
+        else:
+            zdr_model_ids = zdr_result
         raw_specs: Dict[str, Dict[str, Any]] = {}
         models: list[dict[str, Any]] = []
         id_map: Dict[str, str] = {}
